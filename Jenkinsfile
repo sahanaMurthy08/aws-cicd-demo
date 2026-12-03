@@ -1,4 +1,5 @@
 
+```groovy
 pipeline {
 
     agent any
@@ -9,21 +10,10 @@ pipeline {
     }
 
     environment {
-
         AWS_REGION = 'ap-south-1'
-
         ECR_REPOSITORY = 'cicd-demo'
-
         EKS_CLUSTER = 'cicd-demo-eks'
-
-        AWS_ACCOUNT_ID = ''
-
-        ECR_URI = ''
-
         IMAGE_TAG = "${BUILD_NUMBER}"
-
-        IMAGE_URI = ''
-
     }
 
     triggers {
@@ -33,156 +23,120 @@ pipeline {
     stages {
 
         // 1. CHECKOUT
-
         stage('Checkout') {
-
             steps {
-
                 echo 'Downloading source code from GitHub'
-
                 checkout scm
-
             }
         }
 
         // 2. BUILD
-
         stage('Build') {
-
             steps {
-
                 echo 'Building Java application using Maven'
 
-                sh 'mvn clean verify'
-
-                sh 'ls -lh target/'
-
+                sh '''
+                    set -e
+                    mvn clean verify
+                    ls -lh target/
+                '''
             }
         }
 
-        // 3. SONARQUBE
-
+        // 3. SONARQUBE ANALYSIS
         stage('SonarQube Analysis') {
-
             steps {
-
                 withSonarQubeEnv('SonarQube') {
-
                     sh '''
-                    mvn sonar:sonar \
-                    -Dsonar.projectKey=cicd-demo \
-                    -Dsonar.projectName=cicd-demo
+                        set -e
+
+                        mvn org.sonarsource.scanner.maven:sonar-maven-plugin:3.11.0.3922:sonar \
+                        -Dsonar.projectKey=cicd-demo \
+                        -Dsonar.projectName=cicd-demo
                     '''
-
                 }
-
             }
         }
 
+        // 4. QUALITY GATE
         stage('Quality Gate') {
-
             steps {
-
                 timeout(time: 5, unit: 'MINUTES') {
-
-                    waitForQualityGate(
-                        abortPipeline: true
-                    )
-
+                    waitForQualityGate(abortPipeline: true)
                 }
-
             }
         }
 
-        // 4. DOCKER BUILD
-
+        // 5. DOCKER BUILD
         stage('Docker Build') {
-
             steps {
+                echo 'Creating Docker image'
 
-                script {
-
-                    echo 'Creating Docker image'
-
-                    sh """
-                    docker build \
-                    -t ${ECR_REPOSITORY}:${IMAGE_TAG} .
-                    """
-
-                }
-
+                sh '''
+                    set -e
+                    docker build -t cicd-demo:${BUILD_NUMBER} .
+                '''
             }
         }
 
-        // 5. TRIVY SCAN
-
+        // 6. TRIVY SCAN
         stage('Trivy Security Scan') {
-
             steps {
-
                 echo 'Scanning Docker image for vulnerabilities'
 
-                sh """
-                trivy image \
-                --ignore-unfixed \
-                --exit-code 1 \
-                --severity HIGH,CRITICAL \
-                ${ECR_REPOSITORY}:${IMAGE_TAG}
-                """
+                sh '''
+                    set -e
 
+                    trivy image \
+                    --ignore-unfixed \
+                    --exit-code 1 \
+                    --severity HIGH,CRITICAL \
+                    cicd-demo:${BUILD_NUMBER}
+                '''
             }
         }
 
-        // 6. PUSH TO ECR
-
+        // 7. PUSH IMAGE TO ECR
         stage('Push Image to ECR') {
-
             steps {
+                echo 'Pushing Docker image to Amazon ECR'
 
-                script {
+                sh '''
+                    set -e
 
-                    echo 'Pushing Docker image to Amazon ECR'
-
-                    sh """
-                    export AWS_ACCOUNT_ID=\$(aws sts get-caller-identity \
+                    AWS_ACCOUNT_ID=$(aws sts get-caller-identity \
                     --query Account --output text)
 
-                    export ECR_URI=\${AWS_ACCOUNT_ID}.dkr.ecr.\${AWS_REGION}.amazonaws.com/\${ECR_REPOSITORY}
+                    ECR_URI=${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}
 
                     aws ecr get-login-password \
                     --region ${AWS_REGION} | \
                     docker login \
                     --username AWS \
                     --password-stdin \
-                    \${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+                    ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
 
                     docker tag \
-                    ${ECR_REPOSITORY}:${IMAGE_TAG} \
-                    \${ECR_URI}:${IMAGE_TAG}
+                    cicd-demo:${BUILD_NUMBER} \
+                    ${ECR_URI}:${BUILD_NUMBER}
 
-                    docker push \${ECR_URI}:${IMAGE_TAG}
-                    """
-
-                }
-
+                    docker push ${ECR_URI}:${BUILD_NUMBER}
+                '''
             }
         }
 
-        // 7. DEPLOY TO EKS
-
+        // 8. DEPLOY TO EKS
         stage('Deploy to EKS') {
-
             steps {
+                echo 'Deploying ECR image to EKS'
 
-                script {
+                sh '''
+                    set -e
 
-                    echo 'Deploying ECR image to EKS'
-
-                    sh """
-                    export AWS_ACCOUNT_ID=\$(aws sts get-caller-identity \
+                    AWS_ACCOUNT_ID=$(aws sts get-caller-identity \
                     --query Account --output text)
 
-                    export IMAGE_URI=\${AWS_ACCOUNT_ID}.dkr.ecr.\${AWS_REGION}.amazonaws.com/\${ECR_REPOSITORY}:${IMAGE_TAG}
+                    export IMAGE_URI=${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${BUILD_NUMBER}
 
                     aws eks update-kubeconfig \
                     --region ${AWS_REGION} \
@@ -194,37 +148,24 @@ pipeline {
                     --timeout=180s
 
                     kubectl get pods
-
                     kubectl get services
-                    """
-
-                }
-
+                '''
             }
         }
-
     }
 
     post {
-
         success {
-
             echo 'CI/CD Pipeline completed successfully!'
-
         }
 
         failure {
-
             echo 'CI/CD Pipeline failed. Check the failed stage and console output.'
-
         }
 
         always {
-
             echo 'Pipeline execution completed.'
-
         }
-
     }
-
 }
+```
