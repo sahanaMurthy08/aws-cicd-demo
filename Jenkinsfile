@@ -80,21 +80,24 @@ pipeline {
         }
 
         // 6. TRIVY SCAN
-        stage('Trivy Security Scan') {
+
+	stage('Trivy Security Scan') {
+
             steps {
-                echo 'Scanning Docker image for vulnerabilities'
+        echo 'Scanning Docker image for vulnerabilities'
 
-                sh '''
-                    set -e
+            sh '''
+            export TMPDIR=/var/tmp/trivy-tmp
 
-                    trivy image \
-                    --ignore-unfixed \
-                    --exit-code 1 \
-                    --severity HIGH,CRITICAL \
-                    cicd-demo:${BUILD_NUMBER}
-                '''
-            }
-        }
+            trivy image \
+            --ignore-unfixed \
+            --exit-code 1 \
+            --severity HIGH,CRITICAL \
+            "${ECR_REPOSITORY}:${IMAGE_TAG}"
+        '''
+
+    }
+}
 
         // 7. PUSH IMAGE TO ECR
         stage('Push Image to ECR') {
