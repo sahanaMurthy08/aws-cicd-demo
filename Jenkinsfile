@@ -42,7 +42,7 @@ pipeline {
         }
 
         // 3. SONARQUBE ANALYSIS
-        stage('SonarQube Analysis') {
+/*        stage('SonarQube Analysis') {
             steps {
                 withSonarQubeEnv('SonarQube') {
                     sh '''
@@ -56,6 +56,34 @@ pipeline {
                 }
             }
         }
+
+*/
+
+
+	
+stage('SonarQube Analysis') {
+    steps {
+        echo 'Running SonarQube code analysis'
+
+        withCredentials([
+            string(
+                credentialsId: 'sonar-token',
+                variable: 'SONAR_TOKEN'
+            )
+        ]) {
+            withSonarQubeEnv('SonarQube') {
+                sh '''
+                    set -e
+
+                    mvn org.sonarsource.scanner.maven:sonar-maven-plugin:5.5.0.6356:sonar \
+                    -Dsonar.projectKey=cicd-demo \
+                    -Dsonar.projectName=cicd-demo \
+                    -Dsonar.host.url="$SONAR_HOST_URL"
+                '''
+            }
+        }
+    }
+}
 
         // 4. QUALITY GATE
         stage('Quality Gate') {
