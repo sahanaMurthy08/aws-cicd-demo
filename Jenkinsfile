@@ -78,21 +78,44 @@ stage('SonarQube Analysis') {
                     mvn org.sonarsource.scanner.maven:sonar-maven-plugin:5.5.0.6356:sonar \
                     -Dsonar.projectKey=cicd-demo \
                     -Dsonar.projectName=cicd-demo \
-                    -Dsonar.host.url="$SONAR_HOST_URL"
+                    -Dsonar.host.url="$SONAR_HOST_URL" \
+                    -Dsonar.token="$SONAR_TOKEN"
                 '''
             }
         }
     }
 }
 
+              
+
         // 4. QUALITY GATE
-        stage('Quality Gate') {
+/*        stage('Quality Gate') {
             steps {
                 timeout(time: 5, unit: 'MINUTES') {
                     waitForQualityGate(abortPipeline: true)
                 }
             }
         }
+
+*/
+
+stage('Quality Gate') {
+    steps {
+        timeout(time: 5, unit: 'MINUTES') {
+            script {
+                def qg = waitForQualityGate()
+
+                echo "Quality Gate Status: ${qg.status}"
+
+                if (qg.status != 'OK') {
+                    error "SonarQube Quality Gate Failed!"
+                }
+            }
+        }
+    }
+}
+
+
 
         // 5. DOCKER BUILD
         stage('Docker Build') {
