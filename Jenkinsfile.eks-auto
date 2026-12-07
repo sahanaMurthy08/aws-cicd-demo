@@ -1,0 +1,286 @@
+
+pipeline {
+
+    agent any
+
+    options {
+    timeout(time: 90, unit: 'MINUTES')
+    disableConcurrentBuilds()
+}
+
+    tools {
+        jdk 'JDK17'
+        maven 'Maven3'
+    }
+
+    environment {
+        AWS_REGION = 'ap-south-1'
+
+        AWS_ACCOUNT_ID = ''
+        ECR_REPOSITORY = 'cicd-demo'
+        ECR_URI = ''
+        IMAGE_URI = ''
+
+        EKS_CLUSTER = 'cicd-demo-eks-auto'
+        EKS_NODEGROUP = 'cicd-demo-auto-nodes'
+
+        IMAGE_TAG = "auto-${BUILD_NUMBER}"
+        LOCAL_IMAGE = "cicd-demo:auto-${BUILD_NUMBER}"
+    }
+
+
+    stages {
+
+        // 1. CHECKOUT
+        stage('Checkout') {
+            steps {
+                echo 'Downloading source code from GitHub'
+                checkout scm
+            }
+        }
+
+        // 2. BUILD
+        stage('Build') {
+            steps {
+                echo 'Building Java application using Maven'
+
+                sh '''
+                    set -e
+                    mvn clean verify
+                    ls -lh target/
+                '''
+            }
+        }
+
+        // 3. SONARQUBE
+        stage('SonarQube Analysis') {
+            steps {
+                echo 'Running SonarQube code analysis'
+
+                withCredentials([
+                    string(
+                        credentialsId: 'sonar-token',
+                        variable: 'SONAR_TOKEN'
+                    )
+                ]) {
+                    withSonarQubeEnv('SonarQube') {
+                        sh '''
+                            set -e
+
+                            mvn org.sonarsource.scanner.maven:sonar-maven-plugin:5.5.0.6356:sonar \
+                            -Dsonar.projectKey=cicd-demo-eks-auto \
+                            -Dsonar.projectName=cicd-demo-eks-auto \
+                            -Dsonar.host.url="$SONAR_HOST_URL" \
+                            -Dsonar.token="$SONAR_TOKEN"
+                        '''
+                    }
+                }
+            }
+        }
+
+        // 4. QUALITY GATE
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    script {
+                        def qg = waitForQualityGate()
+
+                        echo "Quality Gate Status: ${qg.status}"
+
+                        if (qg.status != 'OK') {
+                            error 'SonarQube Quality Gate Failed!'
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. DOCKER BUILD
+        stage('Docker Build') {
+            steps {
+                echo 'Building Docker image'
+
+                sh '''
+                    set -e
+
+                    docker build \
+                      -t "${LOCAL_IMAGE}" .
+
+                    docker images
+                '''
+            }
+        }
+
+        // 6. TRIVY SCAN
+        stage('Trivy Security Scan') {
+            steps {
+                echo 'Scanning Docker image for vulnerabilities'
+
+                sh '''
+                    set -e
+
+                    export TMPDIR=/var/tmp/trivy-tmp
+                    mkdir -p "$TMPDIR"
+
+                    trivy image \
+                      --ignore-unfixed \
+                      --exit-code 1 \
+                      --severity HIGH,CRITICAL \
+                      "${LOCAL_IMAGE}"
+                '''
+            }
+        }
+
+        // 7. PUSH IMAGE TO ECR
+        stage('Push Image to ECR') {
+            steps {
+                script {
+                    env.AWS_ACCOUNT_ID = sh(
+                        script: 'aws sts get-caller-identity --query Account --output text',
+                        returnStdout: true
+                    ).trim()
+
+                    env.ECR_URI =
+                        "${env.AWS_ACCOUNT_ID}.dkr.ecr.${env.AWS_REGION}.amazonaws.com/${env.ECR_REPOSITORY}"
+
+                    env.IMAGE_URI =
+                        "${env.ECR_URI}:${env.IMAGE_TAG}"
+                }
+
+                sh '''
+                    set -e
+
+                    echo "Logging into Amazon ECR..."
+
+                    aws ecr get-login-password \
+                      --region "${AWS_REGION}" | \
+                    docker login \
+                      --username AWS \
+                      --password-stdin \
+                      "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+                    echo "Tagging Docker image..."
+
+                    docker tag "${LOCAL_IMAGE}" "${IMAGE_URI}"
+
+                    echo "Pushing Docker image..."
+
+                    docker push "${IMAGE_URI}"
+
+                    echo "Image successfully pushed: ${IMAGE_URI}"
+                '''
+            }
+        }
+
+        // 8. CHECK AND CREATE EKS
+        stage('Check and Create EKS Cluster') {
+            steps {
+                sh '''
+                    set -e
+
+                    echo "Checking EKS cluster..."
+
+                    ERROR_FILE=$(mktemp)
+
+                    if aws eks describe-cluster \
+                        --name "${EKS_CLUSTER}" \
+                        --region "${AWS_REGION}" \
+                        >/dev/null 2>"${ERROR_FILE}"; then
+
+                        echo "EKS cluster already exists."
+
+                    elif grep -q "ResourceNotFoundException" "${ERROR_FILE}"; then
+
+                        echo "EKS cluster does not exist."
+                        echo "Creating EKS cluster..."
+
+                        eksctl create cluster \
+                          --name "${EKS_CLUSTER}" \
+                          --region "${AWS_REGION}" \
+                          --nodegroup-name "${EKS_NODEGROUP}" \
+                          --node-type t3.medium \
+                          --nodes 1 \
+                          --nodes-min 1 \
+                          --nodes-max 1 \
+                          --managed \
+                          --wait
+
+                        echo "EKS cluster creation completed."
+
+                    else
+
+                        cat "${ERROR_FILE}"
+                        rm -f "${ERROR_FILE}"
+                        echo "EKS cluster check failed."
+                        exit 1
+
+                    fi
+
+                    rm -f "${ERROR_FILE}"
+
+                    echo "Waiting for EKS cluster..."
+
+                    aws eks wait cluster-active \
+                      --name "${EKS_CLUSTER}" \
+                      --region "${AWS_REGION}"
+
+                    echo "EKS cluster is ACTIVE."
+                '''
+            }
+        }
+
+        // 9. DEPLOY TO NEW EKS
+        stage('Deploy to New EKS') {
+            steps {
+                sh '''
+                    set -e
+
+                    echo "Connecting to new EKS cluster..."
+
+                    aws eks update-kubeconfig \
+                      --region "${AWS_REGION}" \
+                      --name "${EKS_CLUSTER}"
+
+                    echo "Checking worker nodes..."
+
+                    kubectl wait \
+                      --for=condition=Ready \
+                      nodes --all \
+                      --timeout=600s
+
+                    echo "Deploying application..."
+
+                    envsubst < k8s/deployment.yaml | kubectl apply -f -
+
+                    echo "Waiting for deployment rollout..."
+
+                    kubectl rollout status deployment/java-demo \
+                      --timeout=300s
+
+                    echo "Checking deployment..."
+
+                    kubectl get deployments
+                    kubectl get pods -o wide
+                    kubectl get services
+
+                    echo "Application deployment completed."
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Automated AWS CI/CD Pipeline completed successfully!'
+        }
+
+        failure {
+            echo 'Pipeline failed. Check the failed stage and Console Output.'
+        }
+
+        always {
+            echo 'Pipeline execution completed.'
+        }
+    }
+}
+
