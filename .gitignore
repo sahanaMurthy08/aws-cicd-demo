@@ -31,3 +31,5 @@ build/
 
 ### VS Code ###
 .vscode/
+eksctl
+eksctl_Linux_amd64.tar.gz
